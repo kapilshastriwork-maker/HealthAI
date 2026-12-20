@@ -14,7 +14,11 @@ import {
   type InsightsApiResponse,
   type InsightsPayload,
 } from "@/lib/agents/insights-schema";
-import { extractMessageText, getAIClient, isAIConfigured, NEMOTRON_NO_THINK_PARAMS, TEXT_MODEL } from "@/lib/ai-client";
+import {
+  createResilientTextCompletion,
+  extractMessageText,
+  isAIConfigured,
+} from "@/lib/ai-client";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -234,22 +238,17 @@ export async function POST(request: Request) {
       },
     ];
 
-    // Nemotron Lightning's default thinking mode can consume the token budget
-    // inside reasoning_content, leaving message.content empty/truncated.
-    // Disabling thinking plus a strict JSON response format and a larger
-    // max_tokens budget keeps the Insights payload valid. If a deployment
-    // rejects any of it, the catch below still returns the deterministic rule
+    // Hosted NVIDIA NIM can return empty responses or API errors when
+    // `response_format: json_object` is set, and some routes reject
+    // `chat_template_kwargs` with a 400. The resilient helper tries
+    // no-think → pure standard params (8192 tokens) → fallback model.
+    // If every attempt fails, the catch below returns the deterministic rule
     // engine output with HTTP 200.
-    const requestBody = {
-      model: TEXT_MODEL,
-      temperature: 0.2,
-      max_tokens: 4096,
+    const completion = await createResilientTextCompletion({
       messages,
-      response_format: { type: "json_object" as const },
-      ...NEMOTRON_NO_THINK_PARAMS,
-    };
-
-    const completion = await getAIClient().chat.completions.create(requestBody);
+      temperature: 0.2,
+      maxTokens: 8192,
+    });
 
     const content = extractMessageText(completion.choices[0]);
 

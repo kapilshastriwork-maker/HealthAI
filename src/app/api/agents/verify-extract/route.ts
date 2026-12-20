@@ -9,13 +9,11 @@ import {
   type ExtractionEngine,
 } from "@/lib/agents/document-extraction";
 import {
+  createResilientTextCompletion,
   extractMessageText,
-  getAIClient,
   getVisionClient,
   isAIConfigured,
   isVisionConfigured,
-  NEMOTRON_NO_THINK_PARAMS,
-  TEXT_MODEL,
   VISION_MODEL,
 } from "@/lib/ai-client";
 
@@ -25,9 +23,13 @@ export const maxDuration = 60;
 /** Minimum extracted-text length for the Nemotron Text fast-path. */
 const TEXT_PATH_MIN_CHARS = 40;
 
+/** Below this length, extracted text cannot be meaningfully parsed. */
+const UNREADABLE_TEXT_MIN_CHARS = 5;
+
 const NO_STORE_HEADERS = { "Cache-Control": "no-store, max-age=0" };
 
-const VISION_FALLBACK_STATUSES = new Set([422, 429, 502, 503]);
+const UNREADABLE_TEXT_MESSAGE =
+  "Could not read text from this image. Please upload a clearer photo or a digital PDF.";
 
 function getErrorStatus(error: unknown): number | null {
   if (!error || typeof error !== "object") {
@@ -55,26 +57,15 @@ function getErrorMessage(error: unknown): string {
     return error.message;
   }
 
-  return typeof error === "string" ? error : "";
+  return typeof error === "string" ? error : "Unknown upstream error";
 }
 
-/**
- * True when the Vision provider failed because of its hosted image
- * safety-screening sidecar (or a transient upstream outage) — the signal that
- * the client should fall back to local browser OCR + Nemotron Text.
- */
-function isVisionScreeningUnavailable(error: unknown): boolean {
+/** Concise, debuggable description of an upstream provider failure. */
+function formatUpstreamReason(error: unknown): string {
   const status = getErrorStatus(error);
+  const message = getErrorMessage(error).replace(/\s+/g, " ").trim().slice(0, 300);
 
-  if (status !== null && VISION_FALLBACK_STATUSES.has(status)) {
-    return true;
-  }
-
-  const message = getErrorMessage(error);
-
-  return /content safety screening|screening is temporarily unavailable|unavailable/i.test(
-    message,
-  );
+  return status !== null ? `HTTP ${status}: ${message}` : message;
 }
 
 function jsonWithEngine(
@@ -88,18 +79,34 @@ function jsonWithEngine(
 }
 
 /**
+ * Any Vision failure (400/422/500/502/503/504, timeout, empty or unparseable
+ * output) returns this clean 503 signal so the browser automatically runs
+ * Tesseract OCR and retries in `text_only` mode.
+ */
+function visionFallbackResponse(error: string): NextResponse {
+  return NextResponse.json(
+    {
+      error,
+      code: "VISION_SCREENING_UNAVAILABLE",
+      shouldFallbackToClientOcr: true,
+    },
+    { status: 503 },
+  );
+}
+
+/**
  * Agent 1 — Document Verification & Extraction.
  *
  * Accepts either:
  *  - `extractedText` (typed PDF text layer or local browser OCR) → Nemotron
- *    Text performs gatekeeper verification + structured extraction, or
+ *    Text via a 3-attempt resilient chain performs gatekeeper verification +
+ *    structured extraction, or
  *  - `images` (rendered page images) → Nemotron Vision performs the same job.
  *
  * It strips reasoning tags, validates the JSON with Zod, and returns a
  * normalized extraction plus `extractionEngine`. It never writes to a database.
- * When the Vision provider's image safety screening is unavailable, the route
- * returns `shouldFallbackToClientOcr: true` so the browser can OCR locally and
- * retry in `text_only` mode automatically.
+ * Every Vision failure returns `shouldFallbackToClientOcr: true` so the browser
+ * can OCR locally and retry in `text_only` mode automatically.
  */
 export async function POST(request: Request) {
   let body: unknown;
@@ -153,60 +160,41 @@ export async function POST(request: Request) {
       );
     }
 
+    // Guard what local OCR (or direct callers) send: too little text cannot
+    // produce a trustworthy extraction — ask for a clearer upload instead.
+    if (trimmedText.length < UNREADABLE_TEXT_MIN_CHARS) {
+      return NextResponse.json(
+        { error: UNREADABLE_TEXT_MESSAGE, code: "UNREADABLE_TEXT" },
+        { status: 422 },
+      );
+    }
+
     try {
-      const baseRequestBody = {
-        model: TEXT_MODEL,
-        temperature: 0.1,
-        max_tokens: 4096,
-        ...NEMOTRON_NO_THINK_PARAMS,
+      const completion = await createResilientTextCompletion({
         messages: [
           {
-            role: "user" as const,
+            role: "user",
             content: `${buildTextExtractionPrompt(todayIso, trimmedText)}\n\nUploaded file name: ${fileName}`,
           },
         ],
-      };
-
-      // Prefer strict JSON output. Some deployments reject `response_format`
-      // with a 400 — retry once without it while keeping thinking disabled.
-      const requestWithResponseFormat = {
-        ...baseRequestBody,
-        response_format: { type: "json_object" as const },
-      };
-
-      let completion;
-
-      try {
-        completion = await getAIClient().chat.completions.create(
-          requestWithResponseFormat,
-        );
-      } catch (responseFormatError) {
-        if (getErrorStatus(responseFormatError) === 400) {
-          console.warn(
-            "[verify-extract] response_format json_object was rejected (400) — retrying without it.",
-          );
-          completion = await getAIClient().chat.completions.create(
-            baseRequestBody,
-          );
-        } else {
-          throw responseFormatError;
-        }
-      }
+        temperature: 0.1,
+        maxTokens: 8192,
+      });
 
       const content = extractMessageText(completion.choices[0]);
 
       if (content.trim().length < 20) {
+        const finishReason = completion.choices[0]?.finish_reason ?? "unknown";
         console.warn(
           "[verify-extract] Text model returned short/empty output; finish_reason:",
-          completion.choices[0]?.finish_reason,
+          finishReason,
           "preview:",
           content.slice(0, 300).replace(/\s+/g, " "),
         );
 
         return NextResponse.json(
           {
-            error:
-              "The text model returned an empty response. Please try again.",
+            error: `Text extraction failed: the model returned an empty or truncated response (finish_reason: ${finishReason}).`,
             code: "EMPTY_RESPONSE",
           },
           { status: 502 },
@@ -237,22 +225,19 @@ export async function POST(request: Request) {
 
         return NextResponse.json(
           {
-            error:
-              "Nemotron Text returned a response that could not be validated. Please try again.",
+            error: `Text extraction failed: the model response could not be validated (${error.message.slice(0, 200)}).`,
             code: "EXTRACTION_PARSE_ERROR",
           },
           { status: 502 },
         );
       }
 
-      console.error(
-        "[verify-extract] Text extraction request failed:",
-        error instanceof Error ? error.message : error,
-      );
+      const reason = formatUpstreamReason(error);
+      console.error("[verify-extract] Text extraction failed:", reason);
 
       return NextResponse.json(
         {
-          error: "The text extraction model request failed. Please try again.",
+          error: `Text extraction failed: ${reason}`,
           code: "AI_PROVIDER_ERROR",
         },
         { status: 502 },
@@ -287,11 +272,12 @@ export async function POST(request: Request) {
   }
 
   try {
+    // Standard OpenAI parameters only — hosted NIM vision routes can reject
+    // `response_format` or `chat_template_kwargs`.
     const completion = await getVisionClient().chat.completions.create({
       model: VISION_MODEL,
       temperature: 0.1,
       max_tokens: 4096,
-      ...NEMOTRON_NO_THINK_PARAMS,
       messages: [
         {
           role: "user",
@@ -312,64 +298,40 @@ export async function POST(request: Request) {
     const content = extractMessageText(completion.choices[0]);
 
     if (!content.trim()) {
-      return NextResponse.json(
-        {
-          error:
-            "The vision model returned an empty response. Please try again.",
-          code: "EMPTY_RESPONSE",
-        },
-        { status: 502 },
+      console.warn(
+        "[verify-extract] Vision model returned empty content; suggesting client OCR fallback.",
+        "finish_reason:",
+        completion.choices[0]?.finish_reason,
+      );
+      return visionFallbackResponse(
+        "The vision model returned an empty response. Retrying with local OCR + Nemotron Text.",
       );
     }
 
-    const extraction = parseExtractionResponse(content);
+    let extraction;
+
+    try {
+      extraction = parseExtractionResponse(content);
+    } catch (parseError) {
+      console.warn(
+        "[verify-extract] Vision extraction JSON parsing failed:",
+        parseError instanceof Error ? parseError.message : parseError,
+        "preview:",
+        content.slice(0, 300).replace(/\s+/g, " "),
+      );
+      return visionFallbackResponse(
+        "The vision model response could not be validated. Retrying with local OCR + Nemotron Text.",
+      );
+    }
+
     return jsonWithEngine(extraction, "vision_llm");
   } catch (error) {
-    if (error instanceof ExtractionParseError) {
-      console.error(
-        "[verify-extract] Extraction validation failed:",
-        error.message,
-      );
-
-      return NextResponse.json(
-        {
-          error:
-            "Nemotron Vision returned a response that could not be validated. Please retry with a clearer image.",
-          code: "EXTRACTION_PARSE_ERROR",
-        },
-        { status: 502 },
-      );
-    }
-
-    if (isVisionScreeningUnavailable(error)) {
-      console.warn(
-        "[verify-extract] Vision screening unavailable — client OCR fallback suggested:",
-        getErrorStatus(error) ?? "no-status",
-        getErrorMessage(error).slice(0, 200),
-      );
-
-      return NextResponse.json(
-        {
-          error:
-            "The hosted vision model is temporarily unavailable (image safety screening). Retrying with local OCR + Nemotron Text.",
-          code: "VISION_SCREENING_UNAVAILABLE",
-          shouldFallbackToClientOcr: true,
-        },
-        { status: 503 },
-      );
-    }
-
-    console.error(
-      "[verify-extract] Vision request failed:",
-      error instanceof Error ? error.message : error,
+    const detail = formatUpstreamReason(error);
+    console.warn(
+      "[verify-extract] Vision request failed — client OCR fallback suggested:",
+      detail,
     );
 
-    return NextResponse.json(
-      {
-        error: "The vision model request failed. Please try again.",
-        code: "AI_PROVIDER_ERROR",
-      },
-      { status: 502 },
-    );
+    return visionFallbackResponse(`Vision extraction unavailable: ${detail}`);
   }
 }

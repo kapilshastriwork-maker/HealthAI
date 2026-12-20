@@ -397,16 +397,20 @@ export function DocumentUploadZone({
         response.status === 503 &&
         isRecord(payload) &&
         payload.code === "MISSING_API_KEY";
+      // Any Vision failure (422/500/502/503/504/timeout) triggers local OCR +
+      // Nemotron Text fallback. A missing API key is a configuration error, so
+      // fail fast instead of running pointless OCR.
       const shouldFallbackToOcr =
-        !usedPdfTextFastPath &&
-        !isMissingApiKey &&
-        ((isRecord(payload) && payload.shouldFallbackToClientOcr === true) ||
-          response.status === 502 ||
-          response.status === 503);
+        !usedPdfTextFastPath && !isMissingApiKey && !response.ok;
 
       if (shouldFallbackToOcr) {
-        // Vision screening is unavailable: OCR locally in the browser, then
-        // retry Agent 1 with Nemotron Text in text_only mode.
+        const visionFailureDetail =
+          isRecord(payload) && typeof payload.error === "string"
+            ? payload.error
+            : `HTTP ${response.status}`;
+
+        // Vision failed: OCR locally in the browser, then retry Agent 1 with
+        // Nemotron Text in text_only mode.
         localOcrFallbackUsed = true;
         setExtractionRoute("local_ocr_text_llm");
         setOcrProgress(0);
@@ -419,7 +423,7 @@ export function DocumentUploadZone({
 
         if (ocrText.trim().length < 20) {
           throw new Error(
-            "The hosted vision model is temporarily unavailable, and local OCR could not read enough text from this document. Try a clearer photo or re-upload later.",
+            `Vision extraction failed (${visionFailureDetail}), and local OCR could not read enough text from this document. Please upload a clearer photo or a digital PDF.`,
           );
         }
 

@@ -78,9 +78,12 @@ export async function POST(request: Request) {
   try {
     // Nemotron Lightning's default thinking mode would delay streaming and
     // burn tokens inside reasoning_content — disabling it makes answers start
-    // immediately in delta.content. If a deployment rejects it, the catch below
-    // still returns a helpful deterministic fallback.
-    const requestBody = {
+    // immediately in delta.content. Some hosted NIM routes reject
+    // `chat_template_kwargs`, so we retry the stream once with pure standard
+    // OpenAI params; the incremental thinking-tag filter strips any <think>
+    // blocks that appear. If both attempts fail, the outer catch below still
+    // returns a helpful deterministic fallback.
+    const standardRequestBody = {
       model: TEXT_MODEL,
       temperature: 0.25,
       max_tokens: 1800,
@@ -89,6 +92,9 @@ export async function POST(request: Request) {
         { role: "system" as const, content: systemPrompt },
         ...history,
       ],
+    };
+    const noThinkRequestBody = {
+      ...standardRequestBody,
       ...NEMOTRON_NO_THINK_PARAMS,
     };
 
@@ -96,9 +102,23 @@ export async function POST(request: Request) {
       choices: Array<{ delta?: { content?: unknown } }>;
     };
 
-    const completionStream = (await getAIClient().chat.completions.create(
-      requestBody,
-    )) as AsyncIterable<StreamChunk>;
+    let completionStream: AsyncIterable<StreamChunk>;
+
+    try {
+      completionStream = (await getAIClient().chat.completions.create(
+        noThinkRequestBody,
+      )) as AsyncIterable<StreamChunk>;
+    } catch (noThinkError) {
+      console.warn(
+        "[chat] Stream with chat_template_kwargs failed — retrying with standard params:",
+        noThinkError instanceof Error
+          ? noThinkError.message.slice(0, 200)
+          : noThinkError,
+      );
+      completionStream = (await getAIClient().chat.completions.create(
+        standardRequestBody,
+      )) as AsyncIterable<StreamChunk>;
+    }
 
     const filter = createThinkingTagFilter();
 

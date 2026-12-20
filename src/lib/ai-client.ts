@@ -24,6 +24,11 @@ export const VISION_MODEL =
 export const TEXT_MODEL =
   process.env.NVIDIA_TEXT_MODEL?.trim() || DEFAULT_TEXT_MODEL;
 
+/** Last-resort fallback model when TEXT_MODEL fails every attempt. */
+export const TEXT_FALLBACK_MODEL =
+  process.env.NVIDIA_TEXT_FALLBACK_MODEL?.trim() ||
+  "meta/llama-3.3-70b-instruct";
+
 function resolveTextApiKey(): string {
   return process.env.NVIDIA_API_KEY?.trim() || "";
 }
@@ -113,6 +118,147 @@ export function extractMessageText(
   const reasoning = choice?.message?.reasoning_content;
 
   return typeof reasoning === "string" ? reasoning : "";
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Resilient text completion (hosted NIM parameter quirks)                    */
+/* -------------------------------------------------------------------------- */
+
+export interface ResilientTextCompletionParams {
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
+  temperature?: number;
+  maxTokens?: number;
+}
+
+type ChatCompletion = OpenAI.Chat.Completions.ChatCompletion;
+
+function describeUpstreamError(error: unknown): {
+  status: number | null;
+  message: string;
+} {
+  if (error && typeof error === "object") {
+    const candidate = error as {
+      status?: unknown;
+      message?: unknown;
+      response?: { status?: unknown };
+    };
+    const status =
+      typeof candidate.status === "number"
+        ? candidate.status
+        : typeof candidate.response?.status === "number"
+          ? candidate.response.status
+          : null;
+    const message =
+      typeof candidate.message === "string"
+        ? candidate.message
+        : String(error);
+
+    return { status, message: message.slice(0, 300) };
+  }
+
+  return { status: null, message: String(error).slice(0, 300) };
+}
+
+/**
+ * Create a text chat completion with a 3-attempt resilience chain tuned for
+ * hosted NVIDIA NIM quirks on Nemotron 3.5 Lightning:
+ *
+ *  1. TEXT_MODEL + `chat_template_kwargs: { enable_thinking: false }` and NO
+ *     `response_format` (hosted NIM can return empty responses or API errors
+ *     when `response_format: json_object` is set).
+ *  2. TEXT_MODEL with pure standard OpenAI parameters only (`max_tokens: 8192`,
+ *     default thinking enabled) — used if attempt 1 throws ANY error or returns
+ *     empty text (some NIM routes reject `chat_template_kwargs` with a 400).
+ *  3. Fallback model (`meta/llama-3.3-70b-instruct`, overridable via
+ *     `NVIDIA_TEXT_FALLBACK_MODEL`) with pure standard params (`max_tokens: 4096`).
+ *
+ * Each failed attempt logs a concise upstream status + message so Vercel
+ * Runtime Logs show the exact reason. Throws only if attempt 3 also fails.
+ */
+export async function createResilientTextCompletion(
+  params: ResilientTextCompletionParams,
+): Promise<ChatCompletion> {
+  const temperature = params.temperature ?? 0.1;
+  const maxTokens = params.maxTokens ?? 8192;
+  const { messages } = params;
+
+  // Attempt 1 — Nemotron with thinking disabled, no response_format.
+  try {
+    const attemptOneBody = {
+      model: TEXT_MODEL,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      chat_template_kwargs: { enable_thinking: false },
+    };
+    const completion =
+      await getAIClient().chat.completions.create(attemptOneBody);
+
+    if (extractMessageText(completion.choices[0]).trim()) {
+      return completion;
+    }
+
+    console.warn(
+      "[ai-client] Text attempt 1 (no-think) returned empty content; retrying with standard OpenAI params.",
+      "finish_reason:",
+      completion.choices[0]?.finish_reason,
+    );
+  } catch (error) {
+    const { status, message } = describeUpstreamError(error);
+    console.warn(
+      "[ai-client] Text attempt 1 (no-think) failed:",
+      `status=${status ?? "none"}`,
+      message,
+    );
+  }
+
+  // Attempt 2 — Nemotron with pure standard OpenAI parameters only.
+  try {
+    const attemptTwoBody = {
+      model: TEXT_MODEL,
+      messages,
+      temperature,
+      max_tokens: 8192,
+    };
+    const completion =
+      await getAIClient().chat.completions.create(attemptTwoBody);
+
+    if (extractMessageText(completion.choices[0]).trim()) {
+      return completion;
+    }
+
+    console.warn(
+      "[ai-client] Text attempt 2 (standard params) returned empty content; trying fallback model.",
+      "finish_reason:",
+      completion.choices[0]?.finish_reason,
+    );
+  } catch (error) {
+    const { status, message } = describeUpstreamError(error);
+    console.warn(
+      "[ai-client] Text attempt 2 (standard params) failed:",
+      `status=${status ?? "none"}`,
+      message,
+    );
+  }
+
+  // Attempt 3 — fallback model with pure standard OpenAI parameters.
+  try {
+    const attemptThreeBody = {
+      model: TEXT_FALLBACK_MODEL,
+      messages,
+      temperature,
+      max_tokens: 4096,
+    };
+    return await getAIClient().chat.completions.create(attemptThreeBody);
+  } catch (error) {
+    const { status, message } = describeUpstreamError(error);
+    console.warn(
+      `[ai-client] Text attempt 3 (${TEXT_FALLBACK_MODEL}) failed:`,
+      `status=${status ?? "none"}`,
+      message,
+    );
+    throw error;
+  }
 }
 
 /** True when the active provider's server-side text API key is present. Never exposes the key. */
