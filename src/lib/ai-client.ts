@@ -42,6 +42,79 @@ let client: OpenAI | null = null;
 let visionClient: OpenAI | null = null;
 let visionClientCacheKey = "";
 
+/* -------------------------------------------------------------------------- */
+/*  Shared completion helpers                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Nemotron chat-template switch that disables the model's default thinking
+ * mode. Without it, reasoning consumes `max_tokens` inside
+ * `reasoning_content` and leaves `message.content` empty or truncated.
+ *
+ * In the Node `openai` SDK, custom NIM parameters like `chat_template_kwargs`
+ * are spread directly onto the `chat.completions.create({...})` object — NOT
+ * passed inside `extra_body`.
+ */
+export const NEMOTRON_NO_THINK_PARAMS = {
+  chat_template_kwargs: { enable_thinking: false },
+} as Record<string, unknown>;
+
+/** Minimal structural type for a chat completion choice. */
+export interface CompletionChoiceLike {
+  message?: {
+    content?: unknown;
+    reasoning_content?: unknown;
+  } | null;
+}
+
+function readContentParts(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") {
+          return part;
+        }
+
+        if (
+          part &&
+          typeof part === "object" &&
+          "text" in part &&
+          typeof (part as { text?: unknown }).text === "string"
+        ) {
+          return (part as { text: string }).text;
+        }
+
+        return "";
+      })
+      .join("");
+  }
+
+  return "";
+}
+
+/**
+ * Safely read the visible answer text from a completion choice. Falls back to
+ * the model's `reasoning_content` when `message.content` is empty or truncated
+ * (as happens when Nemotron's thinking mode consumes the token budget).
+ */
+export function extractMessageText(
+  choice: CompletionChoiceLike | null | undefined,
+): string {
+  const content = readContentParts(choice?.message?.content);
+
+  if (content.trim()) {
+    return content;
+  }
+
+  const reasoning = choice?.message?.reasoning_content;
+
+  return typeof reasoning === "string" ? reasoning : "";
+}
+
 /** True when the active provider's server-side text API key is present. Never exposes the key. */
 export function isAIConfigured(): boolean {
   return Boolean(resolveTextApiKey());

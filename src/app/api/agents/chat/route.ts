@@ -1,4 +1,9 @@
-import { getAIClient, isAIConfigured, TEXT_MODEL } from "@/lib/ai-client";
+import {
+  getAIClient,
+  isAIConfigured,
+  NEMOTRON_NO_THINK_PARAMS,
+  TEXT_MODEL,
+} from "@/lib/ai-client";
 import {
   buildChatSystemPrompt,
   buildFallbackChatReply,
@@ -71,19 +76,20 @@ export async function POST(request: Request) {
     .map((message) => ({ role: message.role, content: message.content }));
 
   try {
-    // Nemotron Lightning supports an optional chat-template switch that keeps
-    // internal reasoning out of the answer stream. If a deployment rejects it,
-    // the catch below still returns a helpful deterministic fallback.
+    // Nemotron Lightning's default thinking mode would delay streaming and
+    // burn tokens inside reasoning_content — disabling it makes answers start
+    // immediately in delta.content. If a deployment rejects it, the catch below
+    // still returns a helpful deterministic fallback.
     const requestBody = {
       model: TEXT_MODEL,
       temperature: 0.25,
       max_tokens: 1800,
       stream: true,
-      chat_template_kwargs: { enable_thinking: false },
       messages: [
         { role: "system" as const, content: systemPrompt },
         ...history,
       ],
+      ...NEMOTRON_NO_THINK_PARAMS,
     };
 
     type StreamChunk = {

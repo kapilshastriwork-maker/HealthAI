@@ -14,7 +14,7 @@ import {
   type InsightsApiResponse,
   type InsightsPayload,
 } from "@/lib/agents/insights-schema";
-import { getAIClient, isAIConfigured, TEXT_MODEL } from "@/lib/ai-client";
+import { extractMessageText, getAIClient, isAIConfigured, NEMOTRON_NO_THINK_PARAMS, TEXT_MODEL } from "@/lib/ai-client";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -100,35 +100,6 @@ function buildCompactEvaluationForLlm(
         reason: truncateWords(test.reason, 12),
       })),
   };
-}
-
-function getMessageText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") {
-          return part;
-        }
-
-        if (
-          part &&
-          typeof part === "object" &&
-          "text" in part &&
-          typeof (part as { text?: unknown }).text === "string"
-        ) {
-          return (part as { text: string }).text;
-        }
-
-        return "";
-      })
-      .join("");
-  }
-
-  return "";
 }
 
 function fallbackResponse(
@@ -263,21 +234,24 @@ export async function POST(request: Request) {
       },
     ];
 
-    // Nemotron Lightning supports an optional chat-template switch that keeps
-    // internal reasoning from consuming the 2500-token budget reserved for the
-    // strict JSON answer. If a deployment ignores/rejects it, the catch below
-    // falls back to the deterministic rule engine with HTTP 200.
+    // Nemotron Lightning's default thinking mode can consume the token budget
+    // inside reasoning_content, leaving message.content empty/truncated.
+    // Disabling thinking plus a strict JSON response format and a larger
+    // max_tokens budget keeps the Insights payload valid. If a deployment
+    // rejects any of it, the catch below still returns the deterministic rule
+    // engine output with HTTP 200.
     const requestBody = {
       model: TEXT_MODEL,
       temperature: 0.2,
-      max_tokens: 2500,
+      max_tokens: 4096,
       messages,
-      chat_template_kwargs: { enable_thinking: false },
+      response_format: { type: "json_object" as const },
+      ...NEMOTRON_NO_THINK_PARAMS,
     };
 
     const completion = await getAIClient().chat.completions.create(requestBody);
 
-    const content = getMessageText(completion.choices[0]?.message?.content);
+    const content = extractMessageText(completion.choices[0]);
 
     if (!content.trim()) {
       console.warn(

@@ -9,10 +9,12 @@ import {
   type ExtractionEngine,
 } from "@/lib/agents/document-extraction";
 import {
+  extractMessageText,
   getAIClient,
   getVisionClient,
   isAIConfigured,
   isVisionConfigured,
+  NEMOTRON_NO_THINK_PARAMS,
   TEXT_MODEL,
   VISION_MODEL,
 } from "@/lib/ai-client";
@@ -26,35 +28,6 @@ const TEXT_PATH_MIN_CHARS = 40;
 const NO_STORE_HEADERS = { "Cache-Control": "no-store, max-age=0" };
 
 const VISION_FALLBACK_STATUSES = new Set([422, 429, 502, 503]);
-
-function getMessageText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") {
-          return part;
-        }
-
-        if (
-          part &&
-          typeof part === "object" &&
-          "text" in part &&
-          typeof (part as { text?: unknown }).text === "string"
-        ) {
-          return (part as { text: string }).text;
-        }
-
-        return "";
-      })
-      .join("");
-  }
-
-  return "";
-}
 
 function getErrorStatus(error: unknown): number | null {
   if (!error || typeof error !== "object") {
@@ -181,11 +154,11 @@ export async function POST(request: Request) {
     }
 
     try {
-      const requestBody = {
+      const baseRequestBody = {
         model: TEXT_MODEL,
         temperature: 0.1,
-        max_tokens: 3000,
-        chat_template_kwargs: { enable_thinking: false },
+        max_tokens: 4096,
+        ...NEMOTRON_NO_THINK_PARAMS,
         messages: [
           {
             role: "user" as const,
@@ -194,12 +167,42 @@ export async function POST(request: Request) {
         ],
       };
 
-      const completion = await getAIClient().chat.completions.create(
-        requestBody,
-      );
-      const content = getMessageText(completion.choices[0]?.message?.content);
+      // Prefer strict JSON output. Some deployments reject `response_format`
+      // with a 400 — retry once without it while keeping thinking disabled.
+      const requestWithResponseFormat = {
+        ...baseRequestBody,
+        response_format: { type: "json_object" as const },
+      };
 
-      if (!content.trim()) {
+      let completion;
+
+      try {
+        completion = await getAIClient().chat.completions.create(
+          requestWithResponseFormat,
+        );
+      } catch (responseFormatError) {
+        if (getErrorStatus(responseFormatError) === 400) {
+          console.warn(
+            "[verify-extract] response_format json_object was rejected (400) — retrying without it.",
+          );
+          completion = await getAIClient().chat.completions.create(
+            baseRequestBody,
+          );
+        } else {
+          throw responseFormatError;
+        }
+      }
+
+      const content = extractMessageText(completion.choices[0]);
+
+      if (content.trim().length < 20) {
+        console.warn(
+          "[verify-extract] Text model returned short/empty output; finish_reason:",
+          completion.choices[0]?.finish_reason,
+          "preview:",
+          content.slice(0, 300).replace(/\s+/g, " "),
+        );
+
         return NextResponse.json(
           {
             error:
@@ -210,7 +213,20 @@ export async function POST(request: Request) {
         );
       }
 
-      const extraction = parseExtractionResponse(content);
+      let extraction;
+
+      try {
+        extraction = parseExtractionResponse(content);
+      } catch (parseError) {
+        console.warn(
+          "[verify-extract] Text extraction JSON parsing failed:",
+          parseError instanceof Error ? parseError.message : parseError,
+          "preview:",
+          content.slice(0, 300).replace(/\s+/g, " "),
+        );
+        throw parseError;
+      }
+
       return jsonWithEngine(extraction, "text_llm");
     } catch (error) {
       if (error instanceof ExtractionParseError) {
@@ -274,7 +290,8 @@ export async function POST(request: Request) {
     const completion = await getVisionClient().chat.completions.create({
       model: VISION_MODEL,
       temperature: 0.1,
-      max_tokens: 3000,
+      max_tokens: 4096,
+      ...NEMOTRON_NO_THINK_PARAMS,
       messages: [
         {
           role: "user",
@@ -292,7 +309,7 @@ export async function POST(request: Request) {
       ],
     });
 
-    const content = getMessageText(completion.choices[0]?.message?.content);
+    const content = extractMessageText(completion.choices[0]);
 
     if (!content.trim()) {
       return NextResponse.json(
