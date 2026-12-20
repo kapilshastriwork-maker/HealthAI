@@ -1,0 +1,177 @@
+import { getAIClient, isAIConfigured, TEXT_MODEL } from "@/lib/ai-client";
+import {
+  buildChatSystemPrompt,
+  buildFallbackChatReply,
+  chatRequestSchema,
+  MAX_HISTORY_MESSAGES,
+} from "@/lib/agents/chat-schema";
+import { createThinkingTagFilter } from "@/lib/agents/chat-stream";
+
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+const TEXT_HEADERS = {
+  "Content-Type": "text/plain; charset=utf-8",
+  "Cache-Control": "no-cache, no-transform",
+  "X-Accel-Buffering": "no",
+};
+
+function plainTextResponse(
+  text: string,
+  mode: "nemotron_stream" | "deterministic_fallback",
+): Response {
+  return new Response(text, {
+    status: 200,
+    headers: { ...TEXT_HEADERS, "X-HealthAI-Mode": mode },
+  });
+}
+
+function invalidRequestResponse(message: string): Response {
+  return Response.json(
+    { error: `Invalid request: ${message}`, code: "INVALID_REQUEST" },
+    { status: 400 },
+  );
+}
+
+export async function POST(request: Request) {
+  let body: unknown;
+
+  try {
+    body = await request.json();
+  } catch {
+    return invalidRequestResponse("request body must be valid JSON");
+  }
+
+  const parsed = chatRequestSchema.safeParse(body);
+
+  if (!parsed.success) {
+    return invalidRequestResponse(
+      parsed.error.issues[0]?.message ?? "invalid payload",
+    );
+  }
+
+  const { messages, contextPayload } = parsed.data;
+  const lastUserMessage =
+    [...messages].reverse().find((message) => message.role === "user")
+      ?.content ?? "";
+
+  // Graceful fallback: without an API key, stream a deterministic grounded
+  // summary so longitudinal retrieval and KB answers still work.
+  if (!isAIConfigured()) {
+    return plainTextResponse(
+      buildFallbackChatReply(contextPayload, lastUserMessage),
+      "deterministic_fallback",
+    );
+  }
+
+  const encoder = new TextEncoder();
+  const systemPrompt = buildChatSystemPrompt(contextPayload);
+  const history = messages
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map((message) => ({ role: message.role, content: message.content }));
+
+  try {
+    // Nemotron Lightning supports an optional chat-template switch that keeps
+    // internal reasoning out of the answer stream. If a deployment rejects it,
+    // the catch below still returns a helpful deterministic fallback.
+    const requestBody = {
+      model: TEXT_MODEL,
+      temperature: 0.25,
+      max_tokens: 1800,
+      stream: true,
+      chat_template_kwargs: { enable_thinking: false },
+      messages: [
+        { role: "system" as const, content: systemPrompt },
+        ...history,
+      ],
+    };
+
+    type StreamChunk = {
+      choices: Array<{ delta?: { content?: unknown } }>;
+    };
+
+    const completionStream = (await getAIClient().chat.completions.create(
+      requestBody,
+    )) as AsyncIterable<StreamChunk>;
+
+    const filter = createThinkingTagFilter();
+
+    const readable = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        let emitted = false;
+
+        try {
+          for await (const chunk of completionStream) {
+            const delta = chunk.choices[0]?.delta;
+            const text = typeof delta?.content === "string" ? delta.content : "";
+
+            if (!text) {
+              continue;
+            }
+
+            const visible = filter.push(text);
+
+            if (visible) {
+              emitted = true;
+              controller.enqueue(encoder.encode(visible));
+            }
+          }
+
+          const tail = filter.flush();
+
+          if (tail) {
+            emitted = true;
+            controller.enqueue(encoder.encode(tail));
+          }
+
+          if (!emitted) {
+            // The model returned only reasoning / empty content: fall back.
+            console.warn(
+              "[chat] Nemotron stream produced no visible content; using deterministic fallback.",
+            );
+            controller.enqueue(
+              encoder.encode(
+                buildFallbackChatReply(contextPayload, lastUserMessage),
+              ),
+            );
+          }
+
+          controller.close();
+        } catch (streamError) {
+          console.warn(
+            "[chat] Stream interrupted:",
+            streamError instanceof Error ? streamError.message : streamError,
+          );
+
+          try {
+            const fallbackText = buildFallbackChatReply(
+              contextPayload,
+              lastUserMessage,
+            );
+            const suffix = emitted
+              ? `\n\n---\n_The connection was interrupted — showing a deterministic summary instead._\n\n${fallbackText}`
+              : fallbackText;
+            controller.enqueue(encoder.encode(suffix));
+            controller.close();
+          } catch {
+            // Controller already closed; nothing else to do.
+          }
+        }
+      },
+    });
+
+    return new Response(readable, {
+      status: 200,
+      headers: { ...TEXT_HEADERS, "X-HealthAI-Mode": "nemotron_stream" },
+    });
+  } catch (error) {
+    console.warn(
+      "[chat] Nemotron request failed:",
+      error instanceof Error ? error.message : error,
+    );
+    return plainTextResponse(
+      buildFallbackChatReply(contextPayload, lastUserMessage),
+      "deterministic_fallback",
+    );
+  }
+}
